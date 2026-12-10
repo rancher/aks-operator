@@ -57,6 +57,9 @@ spec:
               dockerBridgeCidr:
                 nullable: true
                 type: string
+              enableLocalAccounts:
+                nullable: true
+                type: boolean
               httpApplicationRouting:
                 nullable: true
                 type: boolean

@@ -252,6 +252,11 @@ func (in *AKSClusterConfigSpec) DeepCopyInto(out *AKSClusterConfigSpec) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.EnableLocalAccounts != nil {
+		in, out := &in.EnableLocalAccounts, &out.EnableLocalAccounts
+		*out = new(bool)
+		**out = **in
+	}
 	return
 }
 
