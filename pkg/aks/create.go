@@ -63,8 +63,12 @@ func createManagedCluster(ctx context.Context, cred *Credentials, workplacesClie
 
 	// Azure only accepts disableLocalAccounts on a cluster with managed Entra ID integration.
 	switch String(spec.AuthMode) {
-	case "", aksv1.AuthModeLocal:
-		// Local accounts with Kubernetes RBAC, Azure defaults apply.
+	case "":
+		// Not set, Azure defaults apply.
+	case aksv1.AuthModeLocal:
+		// Local accounts with Kubernetes RBAC. Admin group IDs are not needed. Set explicitly so that updating
+		// an Entra ID cluster to this mode enables local accounts again.
+		managedCluster.Properties.DisableLocalAccounts = to.Ptr(false)
 	case aksv1.AuthModeEntraKubernetesRBAC:
 		if len(spec.AADAdminGroupObjectIDs) == 0 {
 			return nil, fmt.Errorf("aadAdminGroupObjectIds must be set when authMode is %s", aksv1.AuthModeEntraKubernetesRBAC)

@@ -254,6 +254,35 @@ var _ = Describe("updateCluster", func() {
 		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
 		Expect(updatedCluster.Tags).To(HaveLen(0))
 	})
+
+	It("should enable local accounts when authMode is local", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(true)
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+	})
+
+	It("should not disable local accounts on update", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(false)
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+	})
+
+	It("should leave local accounts unchanged when authMode is not set", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(true)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+	})
 })
 
 var _ = Describe("UpdateCluster", func() {

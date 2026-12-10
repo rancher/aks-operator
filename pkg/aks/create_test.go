@@ -634,12 +634,13 @@ var _ = Describe("newManagedCluster with authMode", func() {
 		mockController.Finish()
 	})
 
-	It("should keep local accounts and AAD profile unset for the local auth mode", func() {
+	It("should enable local accounts and keep AAD profile unset for the local auth mode, ignoring admin groups", func() {
 		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+		clusterSpec.AADAdminGroupObjectIDs = []string{"ignored"}
 
 		managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
 		Expect(err).ToNot(HaveOccurred())
-		Expect(managedCluster.Properties.DisableLocalAccounts).To(BeNil())
+		Expect(managedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
 		Expect(managedCluster.Properties.AADProfile).To(BeNil())
 	})
 

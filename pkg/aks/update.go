@@ -172,6 +172,11 @@ func updateCluster(desiredCluster armcontainerservice.ManagedCluster, actualClus
 		actualCluster.Properties.ServicePrincipalProfile = desiredCluster.Properties.ServicePrincipalProfile
 	}
 
+	// Local accounts can be turned back on (authMode local). They are never turned off on update.
+	if desiredCluster.Properties.DisableLocalAccounts != nil && !*desiredCluster.Properties.DisableLocalAccounts {
+		actualCluster.Properties.DisableLocalAccounts = desiredCluster.Properties.DisableLocalAccounts
+	}
+
 	// Tags
 	if desiredCluster.Tags != nil {
 		actualCluster.Tags = desiredCluster.Tags
