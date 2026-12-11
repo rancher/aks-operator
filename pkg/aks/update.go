@@ -33,6 +33,11 @@ func UpdateCluster(ctx context.Context, cred *Credentials, clusterClient service
 		return err
 	}
 
+	// Only change local accounts on update when the spec explicitly sets them, otherwise leave Azure as it is.
+	if spec.DisableLocalAccounts == nil {
+		desiredCluster.Properties.DisableLocalAccounts = nil
+	}
+
 	// Pull the upstream cluster state
 	actualCluster, err := clusterClient.Get(ctx, spec.ResourceGroup, spec.ClusterName, nil)
 	if err != nil {
@@ -172,8 +177,8 @@ func updateCluster(desiredCluster armcontainerservice.ManagedCluster, actualClus
 		actualCluster.Properties.ServicePrincipalProfile = desiredCluster.Properties.ServicePrincipalProfile
 	}
 
-	// Local accounts can be turned back on (authMode local). They are never turned off on update.
-	if desiredCluster.Properties.DisableLocalAccounts != nil && !*desiredCluster.Properties.DisableLocalAccounts {
+	// Local accounts can be turned on or off when the spec explicitly sets them.
+	if desiredCluster.Properties.DisableLocalAccounts != nil {
 		actualCluster.Properties.DisableLocalAccounts = desiredCluster.Properties.DisableLocalAccounts
 	}
 

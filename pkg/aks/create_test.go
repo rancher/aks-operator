@@ -634,14 +634,40 @@ var _ = Describe("newManagedCluster with authMode", func() {
 		mockController.Finish()
 	})
 
-	It("should enable local accounts and keep AAD profile unset for the local auth mode, ignoring admin groups", func() {
+	It("should keep local accounts and AAD profile unset for the local auth mode, ignoring admin groups", func() {
 		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
 		clusterSpec.AADAdminGroupObjectIDs = []string{"ignored"}
 
 		managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
 		Expect(err).ToNot(HaveOccurred())
-		Expect(managedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+		Expect(managedCluster.Properties.DisableLocalAccounts).To(BeNil())
 		Expect(managedCluster.Properties.AADProfile).To(BeNil())
+	})
+
+	It("should reject disabling local accounts for the local auth mode and when authMode is omitted", func() {
+		clusterSpec.DisableLocalAccounts = to.Ptr(true)
+		_, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).To(HaveOccurred())
+
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+		_, err = createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("should allow disableLocalAccounts false for the local auth mode", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+		clusterSpec.DisableLocalAccounts = to.Ptr(false)
+		_, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("should keep local accounts enabled for Entra ID when the spec says so", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		clusterSpec.DisableLocalAccounts = to.Ptr(false)
+		managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(managedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+		Expect(managedCluster.Properties.AADProfile.Managed).To(Equal(to.Ptr(true)))
 	})
 
 	It("should keep local accounts and AAD profile unset when authMode is omitted", func() {
@@ -667,8 +693,7 @@ var _ = Describe("newManagedCluster with authMode", func() {
 	It("should return an error for Entra ID with Kubernetes RBAC without admin groups", func() {
 		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
 
-		_, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
-		Expect(err).To(HaveOccurred())
+		Expect(validateAuthSpec(clusterSpec)).To(HaveOccurred())
 	})
 
 	It("should enable Entra ID with Azure RBAC without requiring admin groups", func() {

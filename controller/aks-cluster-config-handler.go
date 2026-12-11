@@ -460,6 +460,10 @@ func (h *Handler) validateConfig(config *aksv1.AKSClusterConfig) error {
 		return fmt.Errorf("authMode [%s] is not supported for cluster [%s (id: %s)], must be one of %s, %s, %s", aks.String(config.Spec.AuthMode), config.Spec.ClusterName, config.Name,
 			aksv1.AuthModeLocal, aksv1.AuthModeEntraKubernetesRBAC, aksv1.AuthModeEntraAzureRBAC)
 	}
+	if aks.Bool(config.Spec.DisableLocalAccounts) && aks.String(config.Spec.AuthMode) != aksv1.AuthModeEntraKubernetesRBAC && aks.String(config.Spec.AuthMode) != aksv1.AuthModeEntraAzureRBAC {
+		return fmt.Errorf("disableLocalAccounts can only be set when authMode is %s or %s for cluster [%s (id: %s)]",
+			aksv1.AuthModeEntraKubernetesRBAC, aksv1.AuthModeEntraAzureRBAC, config.Spec.ClusterName, config.Name)
+	}
 
 	if config.Spec.Imported {
 		return nil
@@ -937,10 +941,11 @@ func (h *Handler) buildUpstreamClusterState(ctx context.Context, credentials *ak
 		}
 	}
 
-	// Set auth mode from the managed Entra ID integration. An Entra mode is only reported while local accounts are
-	// disabled; with local accounts enabled Rancher authenticates with the admin kubeconfig, which is the local mode.
+	// Set auth mode from the managed Entra ID integration, imported clusters without it use local accounts. Local
+	// accounts are reported separately, as Azure supports them together with Entra ID.
 	upstreamSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
-	if clusterState.Properties.AADProfile != nil && aks.Bool(clusterState.Properties.AADProfile.Managed) && aks.Bool(clusterState.Properties.DisableLocalAccounts) {
+	upstreamSpec.DisableLocalAccounts = to.Ptr(aks.Bool(clusterState.Properties.DisableLocalAccounts))
+	if clusterState.Properties.AADProfile != nil && aks.Bool(clusterState.Properties.AADProfile.Managed) {
 		upstreamSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
 		if aks.Bool(clusterState.Properties.AADProfile.EnableAzureRBAC) {
 			upstreamSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
@@ -1022,16 +1027,17 @@ func (h *Handler) updateUpstreamClusterState(ctx context.Context, config *aksv1.
 		}
 	}
 
-	// switching an Entra ID cluster to the local auth mode enables local accounts again
-	if aks.String(config.Spec.AuthMode) == aksv1.AuthModeLocal && aks.String(upstreamSpec.AuthMode) != aksv1.AuthModeLocal {
+	// check local accounts, only changed when explicitly set
+	if config.Spec.DisableLocalAccounts != nil && aks.Bool(config.Spec.DisableLocalAccounts) != aks.Bool(upstreamSpec.DisableLocalAccounts) {
 		updateMessage = fmt.Sprintf(
-			"Enabling local accounts for cluster [%s (id: %s)]",
+			"Updating disableLocalAccounts to %v for cluster [%s (id: %s)]",
+			aks.Bool(config.Spec.DisableLocalAccounts),
 			config.Spec.ClusterName,
 			config.Name,
 		)
 		logrus.Info(updateMessage)
 		updateAksCluster = true
-		importedClusterSpec.AuthMode = config.Spec.AuthMode
+		importedClusterSpec.DisableLocalAccounts = config.Spec.DisableLocalAccounts
 	}
 
 	// check authorized IP ranges to access AKS
