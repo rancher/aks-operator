@@ -2,15 +2,20 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/v4"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/rancher/aks-operator/pkg/aks"
+	"github.com/rancher/aks-operator/pkg/aks/services"
 	"github.com/rancher/aks-operator/pkg/aks/services/mock_services"
 	aksv1 "github.com/rancher/aks-operator/pkg/apis/aks.cattle.io/v1"
 	aksv1controllers "github.com/rancher/aks-operator/pkg/generated/controllers/aks.cattle.io"
@@ -46,6 +51,51 @@ users:
     client-certificate-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCnRlc3QKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
     client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQp0ZXN0Ci0tLS0tRU5EIFJTQSBQUklWQVRFIEtFWS0tLS0tCg==
     token: dGVzdA==`
+
+const execKubeconfigYAML = `
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCnRlc3QKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+    server: https://test.com
+  name: test
+contexts:
+- context:
+    cluster: test
+    user: test
+  name: test
+current-context: test
+kind: Config
+preferences: {}
+users:
+- name: test
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: kubelogin
+      args:
+      - get-token
+      - --environment
+      - AzurePublicCloud
+      - --server-id
+      - test
+      - --client-id
+      - test
+      - --tenant-id
+      - test
+      interactiveMode: IfAvailable
+      provideClusterInfo: false`
+
+type testTokenCredential struct {
+	token   string
+	err     error
+	options policy.TokenRequestOptions
+}
+
+func (c *testTokenCredential) GetToken(_ context.Context, options policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	c.options = options
+	return azcore.AccessToken{Token: c.token}, c.err
+}
 
 var _ = Describe("importCluster", func() {
 	var (
@@ -95,11 +145,21 @@ var _ = Describe("importCluster", func() {
 	})
 
 	It("should create CA secret and update status", func() {
-		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, "clusterAdmin", nil).
-			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
-				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
-					Properties: &armcontainerservice.AccessProfile{
-						KubeConfig: []byte(kubeconfigYAML),
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, nil).
+			Return(armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(true),
+					},
+				},
+			}, nil)
+
+		clusterClientMock.EXPECT().ListClusterUserCredentials(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName,
+			&armcontainerservice.ManagedClustersClientListClusterUserCredentialsOptions{Format: to.Ptr(armcontainerservice.FormatExec)}).
+			Return(armcontainerservice.ManagedClustersClientListClusterUserCredentialsResponse{
+				CredentialResults: armcontainerservice.CredentialResults{
+					Kubeconfigs: []*armcontainerservice.CredentialResult{
+						{Value: []byte(execKubeconfigYAML)},
 					},
 				},
 			}, nil)
@@ -118,15 +178,38 @@ var _ = Describe("importCluster", func() {
 	})
 
 	It("don't return error if secret already exists", func() {
-		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, "clusterAdmin", nil).
-			Return(
-				armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
-					ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
-						Properties: &armcontainerservice.AccessProfile{
-							KubeConfig: []byte(kubeconfigYAML),
-						},
+		clusterClientMock.EXPECT().Get(
+			gomock.Any(),
+			aksConfig.Spec.ResourceGroup,
+			aksConfig.Spec.ClusterName,
+			nil,
+		).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(false),
 					},
-				}, nil).AnyTimes()
+				},
+			},
+			nil,
+		).AnyTimes()
+
+		clusterClientMock.EXPECT().GetAccessProfile(
+			gomock.Any(),
+			aksConfig.Spec.ResourceGroup,
+			aksConfig.Spec.ClusterName,
+			"clusterAdmin",
+			nil,
+		).Return(
+			armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
+				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
+					Properties: &armcontainerservice.AccessProfile{
+						KubeConfig: []byte(kubeconfigYAML),
+					},
+				},
+			},
+			nil,
+		).AnyTimes()
 
 		gotAKSConfig, err := handler.importCluster(aksConfig)
 		Expect(err).ToNot(HaveOccurred())
@@ -139,10 +222,18 @@ var _ = Describe("importCluster", func() {
 	})
 
 	It("should return error if something fails", func() {
-		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, "clusterAdmin", nil).
-			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
-				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{},
-			}, errors.New("error"))
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, nil).
+			Return(armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(true),
+					},
+				},
+			}, nil)
+
+		clusterClientMock.EXPECT().ListClusterUserCredentials(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName,
+			&armcontainerservice.ManagedClustersClientListClusterUserCredentialsOptions{Format: to.Ptr(armcontainerservice.FormatExec)}).
+			Return(armcontainerservice.ManagedClustersClientListClusterUserCredentialsResponse{}, errors.New("error"))
 
 		gotAKSConfig, err := handler.importCluster(aksConfig)
 		Expect(err).To(HaveOccurred())
@@ -174,6 +265,15 @@ var _ = Describe("getClusterKubeConfig", func() {
 	})
 
 	It("should successfully return kubeconfig", func() {
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfigSpec.ResourceGroup, aksConfigSpec.ClusterName, nil).
+			Return(armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(false),
+					},
+				},
+			}, nil)
+
 		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfigSpec.ResourceGroup, aksConfigSpec.ClusterName, "clusterAdmin", nil).
 			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
 				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
@@ -189,6 +289,15 @@ var _ = Describe("getClusterKubeConfig", func() {
 	})
 
 	It("should return error if azure request fails", func() {
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfigSpec.ResourceGroup, aksConfigSpec.ClusterName, nil).
+			Return(armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(false),
+					},
+				},
+			}, nil)
+
 		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfigSpec.ResourceGroup, aksConfigSpec.ClusterName, "clusterAdmin", nil).
 			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
 				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{},
@@ -199,6 +308,15 @@ var _ = Describe("getClusterKubeConfig", func() {
 	})
 
 	It("should return error if config is failed to be created", func() {
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfigSpec.ResourceGroup, aksConfigSpec.ClusterName, nil).
+			Return(armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(false),
+					},
+				},
+			}, nil)
+
 		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfigSpec.ResourceGroup, aksConfigSpec.ClusterName, "clusterAdmin", nil).
 			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
 				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
@@ -210,6 +328,185 @@ var _ = Describe("getClusterKubeConfig", func() {
 
 		_, err := handler.getClusterKubeConfig(ctx, aksConfigSpec)
 		Expect(err).To(HaveOccurred())
+	})
+
+	It("should return an Entra-authenticated rest config when local accounts are disabled", func() {
+		clusterClientMock.EXPECT().Get(
+			gomock.Any(),
+			aksConfigSpec.ResourceGroup,
+			aksConfigSpec.ClusterName,
+			nil,
+		).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(true),
+					},
+				},
+			},
+			nil,
+		)
+
+		clusterClientMock.EXPECT().ListClusterUserCredentials(
+			gomock.Any(),
+			aksConfigSpec.ResourceGroup,
+			aksConfigSpec.ClusterName,
+			&armcontainerservice.ManagedClustersClientListClusterUserCredentialsOptions{
+				Format: to.Ptr(armcontainerservice.FormatExec),
+			},
+		).Return(
+			armcontainerservice.ManagedClustersClientListClusterUserCredentialsResponse{
+				CredentialResults: armcontainerservice.CredentialResults{
+					Kubeconfigs: []*armcontainerservice.CredentialResult{
+						{Value: []byte(execKubeconfigYAML)},
+					},
+				},
+			},
+			nil,
+		)
+
+		tokenCredential := &testTokenCredential{token: "entra-token"}
+		handler.azureClients.tokenCredential = tokenCredential
+
+		config, err := handler.getClusterKubeConfig(ctx, aksConfigSpec)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(config).ToNot(BeNil())
+		Expect(config.Host).To(Equal("https://test.com"))
+		Expect(config.CAData).NotTo(BeEmpty())
+		Expect(config.BearerToken).To(Equal("entra-token"))
+		Expect(tokenCredential.options).To(Equal(policy.TokenRequestOptions{
+			Scopes: []string{aksAADServerAppID + "/.default"},
+		}))
+	})
+})
+
+var _ = Describe("getClusterKubeConfig with local accounts disabled", func() {
+	var (
+		handler           *Handler
+		mockController    *gomock.Controller
+		clusterClientMock *mock_services.MockManagedClustersClientInterface
+		spec              *aksv1.AKSClusterConfigSpec
+	)
+
+	expectGet := func(props *armcontainerservice.ManagedClusterProperties, err error) {
+		clusterClientMock.EXPECT().Get(gomock.Any(), spec.ResourceGroup, spec.ClusterName, nil).
+			Return(armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{Properties: props},
+			}, err).Times(1)
+	}
+	disabled := &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(true)}
+	userCreds := func(err error, kubeconfigs ...*armcontainerservice.CredentialResult) {
+		clusterClientMock.EXPECT().ListClusterUserCredentials(gomock.Any(), spec.ResourceGroup, spec.ClusterName, gomock.Any()).
+			Return(armcontainerservice.ManagedClustersClientListClusterUserCredentialsResponse{
+				CredentialResults: armcontainerservice.CredentialResults{Kubeconfigs: kubeconfigs},
+			}, err)
+	}
+
+	BeforeEach(func() {
+		mockController = gomock.NewController(GinkgoT())
+		clusterClientMock = mock_services.NewMockManagedClustersClientInterface(mockController)
+		spec = &aksv1.AKSClusterConfigSpec{ResourceGroup: "test", ClusterName: "test"}
+		handler = &Handler{azureClients: azureClients{
+			clustersClient:  clusterClientMock,
+			tokenCredential: &testTokenCredential{token: "entra-token"},
+		}}
+	})
+
+	It("should fail when the cluster cannot be read", func() {
+		expectGet(nil, errors.New("get failed"))
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).To(MatchError(ContainSubstring("get failed")))
+	})
+
+	It("should treat missing properties and a missing disableLocalAccounts as local accounts enabled", func() {
+		for _, props := range []*armcontainerservice.ManagedClusterProperties{nil, {}} {
+			expectGet(props, nil)
+			clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), spec.ResourceGroup, spec.ClusterName, "clusterAdmin", nil).
+				Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
+					ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
+						Properties: &armcontainerservice.AccessProfile{KubeConfig: []byte(kubeconfigYAML)},
+					},
+				}, nil)
+			config, err := handler.getClusterKubeConfig(ctx, spec)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(config.BearerToken).NotTo(Equal("entra-token"))
+		}
+	})
+
+	It("should not request a token when local accounts are enabled", func() {
+		tc := &testTokenCredential{token: "should-not-be-used"}
+		handler.azureClients.tokenCredential = tc
+		expectGet(&armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(false)}, nil)
+		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), spec.ResourceGroup, spec.ClusterName, "clusterAdmin", nil).
+			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
+				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
+					Properties: &armcontainerservice.AccessProfile{KubeConfig: []byte(kubeconfigYAML)},
+				},
+			}, nil)
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(tc.options.Scopes).To(BeEmpty())
+	})
+
+	It("should fail when token acquisition fails, without leaking the token", func() {
+		handler.azureClients.tokenCredential = &testTokenCredential{token: "secret-token", err: errors.New("AADSTS7000215: invalid client secret")}
+		expectGet(disabled, nil)
+		userCreds(nil, &armcontainerservice.CredentialResult{Value: []byte(execKubeconfigYAML)})
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).To(MatchError(ContainSubstring("error acquiring Entra ID token")))
+		Expect(err.Error()).NotTo(ContainSubstring("secret-token"))
+	})
+
+	It("should fail when the token credential is missing", func() {
+		handler.azureClients.tokenCredential = nil
+		expectGet(disabled, nil)
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("should fail when user credentials cannot be listed", func() {
+		expectGet(disabled, nil)
+		userCreds(errors.New("403 AuthorizationFailed"))
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).To(MatchError(ContainSubstring("AuthorizationFailed")))
+	})
+
+	It("should fail when no kubeconfig is returned", func() {
+		expectGet(disabled, nil)
+		userCreds(nil)
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).To(MatchError(ContainSubstring("no kubeconfig returned")))
+	})
+
+	It("should fail when the returned kubeconfig is invalid", func() {
+		expectGet(disabled, nil)
+		userCreds(nil, &armcontainerservice.CredentialResult{Value: []byte("invalid")})
+		_, err := handler.getClusterKubeConfig(ctx, spec)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("should fetch a fresh token on every call", func() {
+		tc := &testTokenCredential{token: "t1"}
+		handler.azureClients.tokenCredential = tc
+		for i := 0; i < 2; i++ {
+			expectGet(disabled, nil)
+			userCreds(nil, &armcontainerservice.CredentialResult{Value: []byte(execKubeconfigYAML)})
+			tc.token = fmt.Sprintf("t%d", i+2)
+			config, err := handler.getClusterKubeConfig(ctx, spec)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(config.BearerToken).To(Equal(tc.token))
+		}
+	})
+
+	It("should read the CA and endpoint without requesting a token", func() {
+		tc := &testTokenCredential{token: "should-not-be-used"}
+		handler.azureClients.tokenCredential = tc
+		expectGet(disabled, nil)
+		userCreds(nil, &armcontainerservice.CredentialResult{Value: []byte(execKubeconfigYAML)})
+		config, err := handler.getClusterCAAndEndpoint(ctx, spec)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(config.Host).To(Equal("https://test.com"))
+		Expect(tc.options.Scopes).To(BeEmpty())
 	})
 })
 
@@ -342,6 +639,40 @@ var _ = Describe("validateConfig", func() {
 		Expect(handler.validateConfig(aksConfig)).NotTo(Succeed())
 
 		Expect(cl.Delete(ctx, secondAKSConfig)).To(Succeed())
+	})
+
+	It("should fail to validate aks config if authMode is not supported", func() {
+		aksConfig.Spec.AuthMode = to.Ptr("bogus")
+		Expect(handler.validateConfig(aksConfig)).NotTo(Succeed())
+	})
+
+	It("should fail to validate an imported aks config if authMode is not supported", func() {
+		aksConfig.Spec.Imported = true
+		aksConfig.Spec.AuthMode = to.Ptr("bogus")
+		Expect(handler.validateConfig(aksConfig)).NotTo(Succeed())
+	})
+
+	It("should fail to validate disableLocalAccounts without an Entra ID authMode", func() {
+		aksConfig.Spec.DisableLocalAccounts = to.Ptr(true)
+		Expect(handler.validateConfig(aksConfig)).NotTo(Succeed())
+
+		aksConfig.Spec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+		Expect(handler.validateConfig(aksConfig)).NotTo(Succeed())
+	})
+
+	It("should validate disableLocalAccounts with an Entra ID authMode", func() {
+		aksConfig.Spec.DisableLocalAccounts = to.Ptr(true)
+		for _, mode := range []string{aksv1.AuthModeEntraKubernetesRBAC, aksv1.AuthModeEntraAzureRBAC} {
+			aksConfig.Spec.AuthMode = to.Ptr(mode)
+			Expect(handler.validateConfig(aksConfig)).To(Succeed())
+		}
+	})
+
+	It("should validate aks config with each supported authMode", func() {
+		for _, mode := range []string{aksv1.AuthModeLocal, aksv1.AuthModeEntraKubernetesRBAC, aksv1.AuthModeEntraAzureRBAC} {
+			aksConfig.Spec.AuthMode = to.Ptr(mode)
+			Expect(handler.validateConfig(aksConfig)).To(Succeed())
+		}
 	})
 
 	It("should fail to validate aks config if resource location is empty", func() {
@@ -695,11 +1026,22 @@ var _ = Describe("waitForCluster", func() {
 			},
 			nil)
 
-		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, "clusterAdmin", nil).
-			Return(armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
-				ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
-					Properties: &armcontainerservice.AccessProfile{
-						KubeConfig: []byte(kubeconfigYAML),
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, nil).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(true),
+					},
+				},
+			},
+			nil)
+
+		clusterClientMock.EXPECT().ListClusterUserCredentials(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName,
+			&armcontainerservice.ManagedClustersClientListClusterUserCredentialsOptions{Format: to.Ptr(armcontainerservice.FormatExec)}).
+			Return(armcontainerservice.ManagedClustersClientListClusterUserCredentialsResponse{
+				CredentialResults: armcontainerservice.CredentialResults{
+					Kubeconfigs: []*armcontainerservice.CredentialResult{
+						{Value: []byte(execKubeconfigYAML)},
 					},
 				},
 			}, nil)
@@ -767,12 +1109,23 @@ var _ = Describe("waitForCluster", func() {
 			},
 			nil)
 
-		clusterClientMock.EXPECT().GetAccessProfile(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, "clusterAdmin", nil).
+		clusterClientMock.EXPECT().Get(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName, nil).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: armcontainerservice.ManagedCluster{
+					Properties: &armcontainerservice.ManagedClusterProperties{
+						DisableLocalAccounts: to.Ptr(true),
+					},
+				},
+			},
+			nil)
+
+		clusterClientMock.EXPECT().ListClusterUserCredentials(gomock.Any(), aksConfig.Spec.ResourceGroup, aksConfig.Spec.ClusterName,
+			&armcontainerservice.ManagedClustersClientListClusterUserCredentialsOptions{Format: to.Ptr(armcontainerservice.FormatExec)}).
 			Return(
-				armcontainerservice.ManagedClustersClientGetAccessProfileResponse{
-					ManagedClusterAccessProfile: armcontainerservice.ManagedClusterAccessProfile{
-						Properties: &armcontainerservice.AccessProfile{
-							KubeConfig: []byte(kubeconfigYAML),
+				armcontainerservice.ManagedClustersClientListClusterUserCredentialsResponse{
+					CredentialResults: armcontainerservice.CredentialResults{
+						Kubeconfigs: []*armcontainerservice.CredentialResult{
+							{Value: []byte(execKubeconfigYAML)},
 						},
 					},
 				},
@@ -929,6 +1282,68 @@ var _ = Describe("buildUpstreamClusterState", func() {
 		Expect(upstreamSpec.AuthorizedIPRanges).To(Equal(utils.ConvertToPointerOfSlice(clusterState.Properties.APIServerAccessProfile.AuthorizedIPRanges)))
 	})
 
+	It("should map managed Entra ID with Azure RBAC to authMode for imported clusters", func() {
+		clusterState.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:             to.Ptr(true),
+			EnableAzureRBAC:     to.Ptr(true),
+			AdminGroupObjectIDs: utils.ConvertToSliceOfPointers(to.Ptr([]string{"test-admin-group-id"})),
+		}
+		clusterState.Properties.DisableLocalAccounts = to.Ptr(true)
+		clusterClientMock.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), nil).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: *clusterState,
+			}, nil)
+
+		upstreamSpec, err := handler.buildUpstreamClusterState(ctx, credentials, &aksConfig.Spec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(upstreamSpec.AuthMode).To(Equal(to.Ptr(aksv1.AuthModeEntraAzureRBAC)))
+		Expect(upstreamSpec.AADAdminGroupObjectIDs).To(Equal([]string{"test-admin-group-id"}))
+	})
+
+	It("should map managed Entra ID with local accounts enabled to the Entra authMode and report local accounts", func() {
+		clusterState.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:         to.Ptr(true),
+			EnableAzureRBAC: to.Ptr(true),
+		}
+		clusterState.Properties.DisableLocalAccounts = to.Ptr(false)
+		clusterClientMock.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), nil).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: *clusterState,
+			}, nil)
+
+		upstreamSpec, err := handler.buildUpstreamClusterState(ctx, credentials, &aksConfig.Spec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(upstreamSpec.AuthMode).To(Equal(to.Ptr(aksv1.AuthModeEntraAzureRBAC)))
+		Expect(upstreamSpec.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+	})
+
+	It("should report disabled local accounts for imported Entra ID clusters", func() {
+		clusterState.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{Managed: to.Ptr(true)}
+		clusterState.Properties.DisableLocalAccounts = to.Ptr(true)
+		clusterClientMock.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), nil).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: *clusterState,
+			}, nil)
+
+		upstreamSpec, err := handler.buildUpstreamClusterState(ctx, credentials, &aksConfig.Spec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(upstreamSpec.AuthMode).To(Equal(to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)))
+		Expect(upstreamSpec.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+	})
+
+	It("should map clusters without managed Entra ID to local authMode", func() {
+		clusterState.Properties.AADProfile = nil
+		clusterClientMock.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), nil).Return(
+			armcontainerservice.ManagedClustersClientGetResponse{
+				ManagedCluster: *clusterState,
+			}, nil)
+
+		upstreamSpec, err := handler.buildUpstreamClusterState(ctx, credentials, &aksConfig.Spec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(upstreamSpec.AuthMode).To(Equal(to.Ptr(aksv1.AuthModeLocal)))
+		Expect(upstreamSpec.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+	})
+
 	It("should fail if azure client fails to get cluster", func() {
 		clusterClientMock.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), nil).Return(
 			armcontainerservice.ManagedClustersClientGetResponse{
@@ -1014,6 +1429,87 @@ var _ = Describe("buildUpstreamClusterState", func() {
 		Expect(upstreamSpec.NodePools[0].Mode).To(BeEmpty())
 		Expect(upstreamSpec.NodePools[0].OsType).To(BeEmpty())
 		Expect(upstreamSpec.NodePools[0].VMSize).To(BeEmpty())
+	})
+})
+
+var _ = Describe("updateUpstreamClusterState local accounts", func() {
+	var (
+		handler           *Handler
+		mockController    *gomock.Controller
+		clusterClientMock *mock_services.MockManagedClustersClientInterface
+		groupsClientMock  *mock_services.MockResourceGroupsClientInterface
+		pollerMock        *mock_services.MockPoller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse]
+		aksConfig         *aksv1.AKSClusterConfig
+		upstreamSpec      *aksv1.AKSClusterConfigSpec
+	)
+
+	BeforeEach(func() {
+		mockController = gomock.NewController(GinkgoT())
+		clusterClientMock = mock_services.NewMockManagedClustersClientInterface(mockController)
+		groupsClientMock = mock_services.NewMockResourceGroupsClientInterface(mockController)
+		pollerMock = mock_services.NewMockPoller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse](mockController)
+
+		aksConfig = &aksv1.AKSClusterConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-local-accounts", Namespace: "default"},
+			Spec: aksv1.AKSClusterConfigSpec{
+				ResourceGroup: "test",
+				ClusterName:   "test",
+				AuthMode:      to.Ptr(aksv1.AuthModeEntraAzureRBAC),
+			},
+		}
+
+		upstreamSpec = &aksv1.AKSClusterConfigSpec{
+			AuthMode:             to.Ptr(aksv1.AuthModeEntraAzureRBAC),
+			DisableLocalAccounts: to.Ptr(true),
+		}
+
+		handler = &Handler{
+			aksCC:        aksFactory.Aks().V1().AKSClusterConfig(),
+			secrets:      coreFactory.Core().V1().Secret(),
+			secretsCache: coreFactory.Core().V1().Secret().Cache(),
+			aksEnqueue:   func(_, _ string) {},
+			azureClients: azureClients{clustersClient: clusterClientMock, resourceGroupsClient: groupsClientMock},
+		}
+	})
+
+	// createConfig stores the config, the handler works on the stored object so the spec must be set before this.
+	createConfig := func(disableLocalAccounts *bool) {
+		aksConfig.Spec.DisableLocalAccounts = disableLocalAccounts
+		Expect(cl.Create(ctx, aksConfig)).To(Succeed())
+		aksConfig.Status.Phase = aksConfigUpdatingPhase
+	}
+
+	AfterEach(func() {
+		Expect(test.CleanupAndWait(ctx, cl, aksConfig)).To(Succeed())
+	})
+
+	It("should enable local accounts when the spec sets disableLocalAccounts to false", func() {
+		createConfig(to.Ptr(false))
+		groupsClientMock.EXPECT().CheckExistence(gomock.Any(), "test", nil).Return(armresources.ResourceGroupsClientCheckExistenceResponse{Success: true}, nil)
+		clusterClientMock.EXPECT().Get(gomock.Any(), "test", "test", nil).Return(armcontainerservice.ManagedClustersClientGetResponse{
+			ManagedCluster: armcontainerservice.ManagedCluster{Properties: &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(true)}},
+		}, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(gomock.Any(), "test", "test", gomock.Any(), nil).
+			DoAndReturn(func(_ context.Context, _, _ string, mc armcontainerservice.ManagedCluster, _ *armcontainerservice.ManagedClustersClientBeginCreateOrUpdateOptions) (services.Poller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse], error) {
+				Expect(mc.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+				return pollerMock, nil
+			})
+		pollerMock.EXPECT().PollUntilDone(gomock.Any(), nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+
+		_, err := handler.updateUpstreamClusterState(ctx, aksConfig, upstreamSpec)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should not update the cluster when disableLocalAccounts is not set", func() {
+		createConfig(nil)
+		_, err := handler.updateUpstreamClusterState(ctx, aksConfig, upstreamSpec)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("should not update the cluster when disableLocalAccounts already matches", func() {
+		createConfig(to.Ptr(true))
+		_, err := handler.updateUpstreamClusterState(ctx, aksConfig, upstreamSpec)
+		Expect(err).NotTo(HaveOccurred())
 	})
 })
 

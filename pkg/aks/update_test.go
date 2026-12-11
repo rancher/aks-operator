@@ -1,12 +1,14 @@
 package aks
 
 import (
+	"context"
 	"errors"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/rancher/aks-operator/pkg/aks/services"
 	"github.com/rancher/aks-operator/pkg/aks/services/mock_services"
 	aksv1 "github.com/rancher/aks-operator/pkg/apis/aks.cattle.io/v1"
 	"go.uber.org/mock/gomock"
@@ -254,6 +256,28 @@ var _ = Describe("updateCluster", func() {
 		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
 		Expect(updatedCluster.Tags).To(HaveLen(0))
 	})
+
+	It("should enable local accounts when the spec sets disableLocalAccounts to false", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(true)
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		clusterSpec.DisableLocalAccounts = to.Ptr(false)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+	})
+
+	It("should disable local accounts when the spec sets disableLocalAccounts to true", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(false)
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterSpec.DisableLocalAccounts = to.Ptr(true)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+	})
 })
 
 var _ = Describe("UpdateCluster", func() {
@@ -285,6 +309,34 @@ var _ = Describe("UpdateCluster", func() {
 		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).Return(pollerMock, nil)
 		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
 		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should leave local accounts unchanged when disableLocalAccounts is not set", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		actual := armcontainerservice.ManagedClustersClientGetResponse{ManagedCluster: armcontainerservice.ManagedCluster{
+			Properties: &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(false)},
+		}}
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(actual, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).
+			DoAndReturn(func(_ context.Context, _, _ string, mc armcontainerservice.ManagedCluster, _ *armcontainerservice.ManagedClustersClientBeginCreateOrUpdateOptions) (services.Poller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse], error) {
+				Expect(mc.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+				return pollerMock, nil
+			})
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should not require admin groups on update for Entra ID with Kubernetes RBAC", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(armcontainerservice.ManagedClustersClientGetResponse{}, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).Return(pollerMock, nil)
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should fail to disable local accounts without an Entra ID auth mode", func() {
+		clusterSpec.DisableLocalAccounts = to.Ptr(true)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).ToNot(Succeed())
 	})
 
 	It("should fail when createManagedCluster returns error", func() {

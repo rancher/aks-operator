@@ -21,7 +21,16 @@ spec:
         properties:
           spec:
             properties:
+              aadAdminGroupObjectIds:
+                items:
+                  nullable: true
+                  type: string
+                nullable: true
+                type: array
               authBaseUrl:
+                nullable: true
+                type: string
+              authMode:
                 nullable: true
                 type: string
               authorizedIpRanges:
@@ -39,6 +48,9 @@ spec:
               clusterName:
                 nullable: true
                 type: string
+              disableLocalAccounts:
+                nullable: true
+                type: boolean
               dnsPrefix:
                 nullable: true
                 type: string

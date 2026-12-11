@@ -35,6 +35,10 @@ func CreateResourceGroup(ctx context.Context, groupsClient services.ResourceGrou
 // We are provisioning a brand new one.
 func CreateCluster(ctx context.Context, cred *Credentials, clusterClient services.ManagedClustersClientInterface, workplaceClient services.WorkplacesClientInterface,
 	spec *aksv1.AKSClusterConfigSpec, phase string) error {
+	if err := validateAuthSpec(spec); err != nil {
+		return err
+	}
+
 	managedCluster, err := createManagedCluster(ctx, cred, workplaceClient, spec, phase)
 	if err != nil {
 		return err
@@ -51,6 +55,24 @@ func CreateCluster(ctx context.Context, cred *Credentials, clusterClient service
 	return err
 }
 
+// entraDisableLocalAccounts returns the disableLocalAccounts value for Entra ID auth modes. Local accounts are
+// disabled unless the spec explicitly keeps them enabled.
+func entraDisableLocalAccounts(spec *aksv1.AKSClusterConfigSpec) *bool {
+	if spec.DisableLocalAccounts != nil {
+		return to.Ptr(*spec.DisableLocalAccounts)
+	}
+	return to.Ptr(true)
+}
+
+// validateAuthSpec checks the auth settings that are required when a cluster is created. It is not applied on
+// update, so imported clusters that already exist in Azure without admin groups can still be updated.
+func validateAuthSpec(spec *aksv1.AKSClusterConfigSpec) error {
+	if String(spec.AuthMode) == aksv1.AuthModeEntraKubernetesRBAC && len(spec.AADAdminGroupObjectIDs) == 0 {
+		return fmt.Errorf("aadAdminGroupObjectIds must be set when authMode is %s", aksv1.AuthModeEntraKubernetesRBAC)
+	}
+	return nil
+}
+
 // createManagedCluster creates a new managed Kubernetes cluster.
 func createManagedCluster(ctx context.Context, cred *Credentials, workplacesClient services.WorkplacesClientInterface, spec *aksv1.AKSClusterConfigSpec, phase string) (*armcontainerservice.ManagedCluster, error) {
 	managedCluster := &armcontainerservice.ManagedCluster{
@@ -59,6 +81,32 @@ func createManagedCluster(ctx context.Context, cred *Credentials, workplacesClie
 		Properties: &armcontainerservice.ManagedClusterProperties{
 			KubernetesVersion: spec.KubernetesVersion,
 		},
+	}
+
+	// Azure only accepts disableLocalAccounts on a cluster with managed Entra ID integration.
+	switch String(spec.AuthMode) {
+	case "", aksv1.AuthModeLocal:
+		// Local accounts with Kubernetes RBAC, Azure defaults apply. Admin group IDs are not needed.
+		if Bool(spec.DisableLocalAccounts) {
+			return nil, fmt.Errorf("disableLocalAccounts can only be set when authMode is %s or %s", aksv1.AuthModeEntraKubernetesRBAC, aksv1.AuthModeEntraAzureRBAC)
+		}
+	case aksv1.AuthModeEntraKubernetesRBAC:
+		managedCluster.Properties.DisableLocalAccounts = entraDisableLocalAccounts(spec)
+		managedCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:             to.Ptr(true),
+			AdminGroupObjectIDs: to.SliceOfPtrs(spec.AADAdminGroupObjectIDs...),
+		}
+	case aksv1.AuthModeEntraAzureRBAC:
+		managedCluster.Properties.DisableLocalAccounts = entraDisableLocalAccounts(spec)
+		managedCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:         to.Ptr(true),
+			EnableAzureRBAC: to.Ptr(true),
+		}
+		if len(spec.AADAdminGroupObjectIDs) > 0 {
+			managedCluster.Properties.AADProfile.AdminGroupObjectIDs = to.SliceOfPtrs(spec.AADAdminGroupObjectIDs...)
+		}
+	default:
+		return nil, fmt.Errorf("authMode '%s' is not supported", String(spec.AuthMode))
 	}
 
 	managedCluster.Tags = make(map[string]*string)
