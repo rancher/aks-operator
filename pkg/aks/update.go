@@ -27,16 +27,29 @@ func UpdateClusterTags(ctx context.Context, clusterClient services.ManagedCluste
 // and then only updates managed fields.
 func UpdateCluster(ctx context.Context, cred *Credentials, clusterClient services.ManagedClustersClientInterface, workplaceClient services.WorkplacesClientInterface,
 	spec *aksv1.AKSClusterConfigSpec, phase string) error {
+	if err := ValidateAuthSpec(spec); err != nil {
+		return err
+	}
+
 	// Create a new managed cluster from the AKS cluster config
 	desiredCluster, err := createManagedCluster(ctx, cred, workplaceClient, spec, phase)
 	if err != nil {
 		return err
 	}
 
+	// Only change local accounts on update when the spec explicitly sets enableLocalAccounts, otherwise leave Azure as it is.
+	if spec.EnableLocalAccounts == nil || !IsEntraAuthMode(String(spec.AuthMode)) {
+		desiredCluster.Properties.DisableLocalAccounts = nil
+	}
+
 	// Pull the upstream cluster state
 	actualCluster, err := clusterClient.Get(ctx, spec.ResourceGroup, spec.ClusterName, nil)
 	if err != nil {
 		logrus.Errorf("error getting upstream AKS cluster by name [%s]: %s", spec.ClusterName, err.Error())
+		return err
+	}
+
+	if err := validateUpdateAuthSpec(spec, actualCluster.ManagedCluster); err != nil {
 		return err
 	}
 
@@ -170,6 +183,22 @@ func updateCluster(desiredCluster armcontainerservice.ManagedCluster, actualClus
 	// Service principal client id and secret
 	if desiredCluster.Properties.ServicePrincipalProfile != nil {
 		actualCluster.Properties.ServicePrincipalProfile = desiredCluster.Properties.ServicePrincipalProfile
+	}
+
+	// Local accounts can be turned on or off when the spec explicitly sets them.
+	if desiredCluster.Properties.DisableLocalAccounts != nil {
+		actualCluster.Properties.DisableLocalAccounts = desiredCluster.Properties.DisableLocalAccounts
+	}
+
+	// Entra ID integration: auth mode (Azure RBAC), and admin groups. The desired profile is only set for Entra ID auth
+	// modes, so local mode leaves the upstream profile alone. The spec is the full state, so groups are replaced.
+	if desiredCluster.Properties.AADProfile != nil {
+		if actualCluster.Properties.AADProfile == nil {
+			actualCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{}
+		}
+		actualCluster.Properties.AADProfile.Managed = desiredCluster.Properties.AADProfile.Managed
+		actualCluster.Properties.AADProfile.EnableAzureRBAC = desiredCluster.Properties.AADProfile.EnableAzureRBAC
+		actualCluster.Properties.AADProfile.AdminGroupObjectIDs = desiredCluster.Properties.AADProfile.AdminGroupObjectIDs
 	}
 
 	// Tags

@@ -609,3 +609,87 @@ func newTestClusterSpec() *aksv1.AKSClusterConfigSpec {
 		LogAnalyticsWorkspaceName:  to.Ptr("test-log-analytics-workspace-name"),
 	}
 }
+
+var _ = Describe("newManagedCluster with authMode", func() {
+	var (
+		mockController       *gomock.Controller
+		workplacesClientMock *mock_services.MockWorkplacesClientInterface
+		clusterSpec          *aksv1.AKSClusterConfigSpec
+		cred                 *Credentials
+	)
+
+	BeforeEach(func() {
+		mockController = gomock.NewController(GinkgoT())
+		workplacesClientMock = mock_services.NewMockWorkplacesClientInterface(mockController)
+		clusterSpec = newTestClusterSpec()
+		clusterSpec.Monitoring = to.Ptr(false)
+		cred = &Credentials{
+			ClientID:     "test-client-id",
+			ClientSecret: "test-client-secret",
+			TenantID:     "test-tenant-id",
+		}
+	})
+
+	AfterEach(func() {
+		mockController.Finish()
+	})
+
+	It("should leave local accounts and AAD profile unset for the local auth mode and when authMode is omitted", func() {
+		clusterSpec.AADAdminGroupObjectIDs = []string{"ignored"}
+		for _, mode := range []*string{to.Ptr(aksv1.AuthModeLocal), nil} {
+			clusterSpec.AuthMode = mode
+			managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(managedCluster.Properties.DisableLocalAccounts).To(BeNil())
+			Expect(managedCluster.Properties.AADProfile).To(BeNil())
+		}
+	})
+
+	It("should keep local accounts enabled for Entra ID when enableLocalAccounts is true", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		clusterSpec.EnableLocalAccounts = to.Ptr(true)
+		managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(managedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+		Expect(managedCluster.Properties.AADProfile.Managed).To(Equal(to.Ptr(true)))
+	})
+
+	It("should enable Entra ID with Kubernetes RBAC and admin groups", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterSpec.AADAdminGroupObjectIDs = []string{"test-admin-group-id"}
+
+		managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(managedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+		Expect(managedCluster.Properties.AADProfile.Managed).To(Equal(to.Ptr(true)))
+		Expect(managedCluster.Properties.AADProfile.EnableAzureRBAC).To(Equal(to.Ptr(false)))
+		Expect(managedCluster.Properties.AADProfile.AdminGroupObjectIDs).To(HaveLen(1))
+		Expect(*managedCluster.Properties.AADProfile.AdminGroupObjectIDs[0]).To(Equal("test-admin-group-id"))
+	})
+
+	It("should only require admin groups for Entra ID with Kubernetes RBAC when local accounts are disabled", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		Expect(ValidateCreateAuthSpec(clusterSpec)).To(HaveOccurred())
+
+		clusterSpec.EnableLocalAccounts = to.Ptr(true)
+		Expect(ValidateCreateAuthSpec(clusterSpec)).To(Succeed())
+	})
+
+	It("should enable Entra ID with Azure RBAC without requiring admin groups", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+
+		managedCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(managedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+		Expect(managedCluster.Properties.AADProfile.Managed).To(Equal(to.Ptr(true)))
+		Expect(managedCluster.Properties.AADProfile.EnableAzureRBAC).To(Equal(to.Ptr(true)))
+		Expect(managedCluster.Properties.AADProfile.AdminGroupObjectIDs).To(BeEmpty())
+	})
+
+	It("should return an error for an unsupported authMode", func() {
+		clusterSpec.AuthMode = to.Ptr("unknown")
+
+		_, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "test-phase")
+		Expect(err).To(HaveOccurred())
+	})
+})

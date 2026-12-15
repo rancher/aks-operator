@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	wranglerv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
@@ -101,6 +103,7 @@ type azureClients struct {
 	resourceGroupsClient services.ResourceGroupsClientInterface
 	agentPoolsClient     services.AgentPoolsClientInterface
 	workplacesClient     services.WorkplacesClientInterface
+	tokenCredential      azcore.TokenCredential
 }
 
 func Register(
@@ -450,6 +453,10 @@ func (h *Handler) validateConfig(config *aksv1.AKSClusterConfig) error {
 		return fmt.Errorf("couldn't get secret [%s] with error: %v", config.Spec.AzureCredentialSecret, err)
 	}
 
+	if err := aks.ValidateAuthSpec(&config.Spec); err != nil {
+		return fmt.Errorf("invalid config for cluster [%s (id: %s)]: %w", config.Spec.ClusterName, config.Name, err)
+	}
+
 	if config.Spec.Imported {
 		return nil
 	}
@@ -619,7 +626,7 @@ func (h *Handler) enqueueUpdate(config *aksv1.AKSClusterConfig) (*aksv1.AKSClust
 // createCASecret creates a secret containing ca and endpoint. These can be used to create a kubeconfig via
 // the go sdk
 func (h *Handler) createCASecret(ctx context.Context, config *aksv1.AKSClusterConfig) error {
-	kubeConfig, err := h.getClusterKubeConfig(ctx, &config.Spec)
+	kubeConfig, err := h.getClusterCAAndEndpoint(ctx, &config.Spec)
 	if err != nil {
 		return err
 	}
@@ -648,17 +655,104 @@ func (h *Handler) createCASecret(ctx context.Context, config *aksv1.AKSClusterCo
 	return err
 }
 
+// localAccountsDisabled reports whether the cluster has local accounts disabled. A missing value means local
+// accounts are enabled, which is the AKS default.
+func localAccountsDisabled(cluster *armcontainerservice.ManagedCluster) bool {
+	return cluster.Properties != nil && aks.Bool(cluster.Properties.DisableLocalAccounts)
+}
+
+// getClusterCAAndEndpoint retrieves the cluster's API server endpoint and CA certificate.
+func (h *Handler) getClusterCAAndEndpoint(ctx context.Context, spec *aksv1.AKSClusterConfigSpec) (*rest.Config, error) {
+	clusterState, err := h.azureClients.clustersClient.Get(ctx, spec.ResourceGroup, spec.ClusterName, nil)
+	if err != nil {
+		return nil, err
+	}
+	return h.getCAAndEndpoint(ctx, spec, localAccountsDisabled(&clusterState.ManagedCluster))
+}
+
+// getCAAndEndpoint returns a REST config holding only the API server endpoint and CA of the cluster. With local
+// accounts disabled the admin credentials are not available, so the user credentials are used instead; they carry
+// the same endpoint and CA but no usable identity.
+func (h *Handler) getCAAndEndpoint(ctx context.Context, spec *aksv1.AKSClusterConfigSpec, localDisabled bool) (*rest.Config, error) {
+	logrus.Infof("Retrieving cluster CA and endpoint for cluster [%s]", spec.ClusterName)
+
+	var kubeconfig []byte
+	if localDisabled {
+		credentials, err := h.azureClients.clustersClient.ListClusterUserCredentials(
+			ctx,
+			spec.ResourceGroup,
+			spec.ClusterName,
+			&armcontainerservice.ManagedClustersClientListClusterUserCredentialsOptions{
+				Format: to.Ptr(armcontainerservice.FormatExec),
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if len(credentials.Kubeconfigs) == 0 || credentials.Kubeconfigs[0] == nil {
+			return nil, fmt.Errorf("no kubeconfig returned for cluster [%s]", spec.ClusterName)
+		}
+		kubeconfig = credentials.Kubeconfigs[0].Value
+	} else {
+		accessProfile, err := h.azureClients.clustersClient.GetAccessProfile(ctx, spec.ResourceGroup, spec.ClusterName, "clusterAdmin", nil)
+		if err != nil {
+			return nil, err
+		}
+		if accessProfile.Properties == nil {
+			return nil, fmt.Errorf("no access profile returned for cluster [%s]", spec.ClusterName)
+		}
+		kubeconfig = accessProfile.Properties.KubeConfig
+	}
+
+	logrus.Infof("Cluster CA and endpoint retrieved successfully for cluster [%s]", spec.ClusterName)
+	return clientcmd.RESTConfigFromKubeConfig(kubeconfig)
+}
+
+// aksAADServerAppID is the Azure AD application ID of the "Azure Kubernetes Service AAD Server" app.
+const aksAADServerAppID = "6dae42f8-4368-4678-94ff-3960e28e3630"
+
+// getClusterKubeConfig returns a REST config for clusters with local accounts enabled or disabled.
 func (h *Handler) getClusterKubeConfig(ctx context.Context, spec *aksv1.AKSClusterConfigSpec) (restConfig *rest.Config, err error) {
-	accessProfile, err := h.azureClients.clustersClient.GetAccessProfile(ctx, spec.ResourceGroup, spec.ClusterName, "clusterAdmin", nil)
+	logrus.Infof("Retrieving cluster kubeconfig for cluster [%s]", spec.ClusterName)
+	clusterState, err := h.azureClients.clustersClient.Get(ctx, spec.ResourceGroup, spec.ClusterName, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	config, err := clientcmd.RESTConfigFromKubeConfig(accessProfile.Properties.KubeConfig)
+	if localAccountsDisabled(&clusterState.ManagedCluster) {
+		return h.getEntraClusterKubeConfig(ctx, spec)
+	}
+
+	return h.getCAAndEndpoint(ctx, spec, false)
+}
+
+// getEntraClusterKubeConfig builds a rest.Config for a cluster with local accounts disabled. The bearer token is
+// a short-lived Entra ID access token that is only held in memory; it is never stored or logged. Whether the token
+// is authorized on the cluster is decided by the Kubernetes API server (Azure RBAC or Kubernetes RBAC).
+func (h *Handler) getEntraClusterKubeConfig(ctx context.Context, spec *aksv1.AKSClusterConfigSpec) (*rest.Config, error) {
+	if h.azureClients.tokenCredential == nil {
+		return nil, fmt.Errorf("cluster [%s] has local accounts disabled but no Entra ID credential is available", spec.ClusterName)
+	}
+
+	caAndEndpoint, err := h.getCAAndEndpoint(ctx, spec, true)
 	if err != nil {
 		return nil, err
 	}
-	return config, nil
+
+	token, err := h.azureClients.tokenCredential.GetToken(ctx, policy.TokenRequestOptions{
+		Scopes: []string{aksAADServerAppID + "/.default"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("error acquiring Entra ID token for cluster [%s]: %w", spec.ClusterName, err)
+	}
+
+	return &rest.Config{
+		Host: caAndEndpoint.Host,
+		TLSClientConfig: rest.TLSClientConfig{
+			CAData: caAndEndpoint.CAData,
+		},
+		BearerToken: token.Token,
+	}, nil
 }
 
 func (h *Handler) buildUpstreamClusterState(ctx context.Context, credentials *aks.Credentials, spec *aksv1.AKSClusterConfigSpec) (*aksv1.AKSClusterConfigSpec, error) {
@@ -839,7 +933,39 @@ func (h *Handler) buildUpstreamClusterState(ctx context.Context, credentials *ak
 		}
 	}
 
+	// Set auth mode from the managed Entra ID integration, imported clusters without it use local accounts. Local
+	// accounts are only reported for Entra ID auth modes, Azure supports them together with Entra ID.
+	upstreamSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+	if clusterState.Properties.AADProfile != nil && aks.Bool(clusterState.Properties.AADProfile.Managed) {
+		upstreamSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		upstreamSpec.EnableLocalAccounts = to.Ptr(!aks.Bool(clusterState.Properties.DisableLocalAccounts))
+		if aks.Bool(clusterState.Properties.AADProfile.EnableAzureRBAC) {
+			upstreamSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		}
+		for _, groupID := range clusterState.Properties.AADProfile.AdminGroupObjectIDs {
+			upstreamSpec.AADAdminGroupObjectIDs = append(upstreamSpec.AADAdminGroupObjectIDs, aks.String(groupID))
+		}
+	}
+
 	return upstreamSpec, err
+}
+
+// sameGroupIDs reports whether two lists of admin group object IDs hold the same IDs, in any order.
+func sameGroupIDs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[string]int, len(a))
+	for _, id := range a {
+		counts[id]++
+	}
+	for _, id := range b {
+		counts[id]--
+		if counts[id] < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // updateUpstreamClusterState compares the upstream spec with the config spec, then updates the upstream AKS cluster to
@@ -908,6 +1034,32 @@ func (h *Handler) updateUpstreamClusterState(ctx context.Context, config *aksv1.
 			logrus.Debugf("config: %s; upstream: %s", aks.String(config.Spec.KubernetesVersion), aks.String(upstreamSpec.KubernetesVersion))
 			updateAksCluster = true
 			importedClusterSpec.KubernetesVersion = config.Spec.KubernetesVersion
+		}
+	}
+
+	// check the Entra ID integration: auth mode, admin groups and local accounts (enableLocalAccounts). Only applies when
+	// the spec sets an Entra ID auth mode, local mode leaves the cluster as it is.
+	if aks.IsEntraAuthMode(aks.String(config.Spec.AuthMode)) {
+		if !aks.IsEntraAuthMode(aks.String(upstreamSpec.AuthMode)) {
+			return config, fmt.Errorf("cannot set authMode to %s for cluster [%s (id: %s)] because it has no managed Entra ID integration", aks.String(config.Spec.AuthMode), config.Spec.ClusterName, config.Name)
+		}
+		authModeChanged := aks.String(config.Spec.AuthMode) != aks.String(upstreamSpec.AuthMode)
+		groupsChanged := !sameGroupIDs(config.Spec.AADAdminGroupObjectIDs, upstreamSpec.AADAdminGroupObjectIDs)
+		localAccountsChanged := config.Spec.EnableLocalAccounts != nil && aks.Bool(config.Spec.EnableLocalAccounts) != aks.Bool(upstreamSpec.EnableLocalAccounts)
+		if authModeChanged || groupsChanged || localAccountsChanged {
+			updateMessage = fmt.Sprintf(
+				"Updating Entra ID integration for cluster [%s (id: %s)] to authMode %s",
+				config.Spec.ClusterName,
+				config.Name,
+				aks.String(config.Spec.AuthMode),
+			)
+			logrus.Info(updateMessage)
+			updateAksCluster = true
+			importedClusterSpec.AuthMode = config.Spec.AuthMode
+			importedClusterSpec.AADAdminGroupObjectIDs = config.Spec.AADAdminGroupObjectIDs
+			if config.Spec.EnableLocalAccounts != nil {
+				importedClusterSpec.EnableLocalAccounts = config.Spec.EnableLocalAccounts
+			}
 		}
 	}
 
@@ -1206,6 +1358,7 @@ func (h *Handler) getAzureClients(config *aksv1.AKSClusterConfig) error {
 		resourceGroupsClient: rgClient,
 		agentPoolsClient:     agentPoolsClient,
 		workplacesClient:     workplacesClient,
+		tokenCredential:      clientSecretCredential,
 	}
 
 	return nil

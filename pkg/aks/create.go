@@ -35,6 +35,10 @@ func CreateResourceGroup(ctx context.Context, groupsClient services.ResourceGrou
 // We are provisioning a brand new one.
 func CreateCluster(ctx context.Context, cred *Credentials, clusterClient services.ManagedClustersClientInterface, workplaceClient services.WorkplacesClientInterface,
 	spec *aksv1.AKSClusterConfigSpec, phase string) error {
+	if err := ValidateCreateAuthSpec(spec); err != nil {
+		return err
+	}
+
 	managedCluster, err := createManagedCluster(ctx, cred, workplaceClient, spec, phase)
 	if err != nil {
 		return err
@@ -59,6 +63,31 @@ func createManagedCluster(ctx context.Context, cred *Credentials, workplacesClie
 		Properties: &armcontainerservice.ManagedClusterProperties{
 			KubernetesVersion: spec.KubernetesVersion,
 		},
+	}
+
+	// Azure only accepts disableLocalAccounts on a cluster with managed Entra ID integration. Local accounts are only
+	// changed for Entra ID auth modes, the local mode keeps the Azure default.
+	switch String(spec.AuthMode) {
+	case "", aksv1.AuthModeLocal:
+		// Local accounts with Kubernetes RBAC, Azure defaults apply.
+	case aksv1.AuthModeEntraKubernetesRBAC:
+		managedCluster.Properties.DisableLocalAccounts = to.Ptr(!entraLocalAccountsEnabled(spec))
+		managedCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:             to.Ptr(true),
+			EnableAzureRBAC:     to.Ptr(false),
+			AdminGroupObjectIDs: to.SliceOfPtrs(spec.AADAdminGroupObjectIDs...),
+		}
+	case aksv1.AuthModeEntraAzureRBAC:
+		managedCluster.Properties.DisableLocalAccounts = to.Ptr(!entraLocalAccountsEnabled(spec))
+		managedCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:         to.Ptr(true),
+			EnableAzureRBAC: to.Ptr(true),
+		}
+		if len(spec.AADAdminGroupObjectIDs) > 0 {
+			managedCluster.Properties.AADProfile.AdminGroupObjectIDs = to.SliceOfPtrs(spec.AADAdminGroupObjectIDs...)
+		}
+	default:
+		return nil, fmt.Errorf("authMode '%s' is not supported", String(spec.AuthMode))
 	}
 
 	managedCluster.Tags = make(map[string]*string)

@@ -1,12 +1,14 @@
 package aks
 
 import (
+	"context"
 	"errors"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/rancher/aks-operator/pkg/aks/services"
 	"github.com/rancher/aks-operator/pkg/aks/services/mock_services"
 	aksv1 "github.com/rancher/aks-operator/pkg/apis/aks.cattle.io/v1"
 	"go.uber.org/mock/gomock"
@@ -254,6 +256,72 @@ var _ = Describe("updateCluster", func() {
 		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
 		Expect(updatedCluster.Tags).To(HaveLen(0))
 	})
+
+	It("should enable local accounts when enableLocalAccounts is true", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(true)
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		clusterSpec.EnableLocalAccounts = to.Ptr(true)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+	})
+
+	It("should disable local accounts when enableLocalAccounts is false", func() {
+		actualCluster.Properties.DisableLocalAccounts = to.Ptr(false)
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterSpec.EnableLocalAccounts = to.Ptr(false)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+	})
+
+	It("should switch from Azure RBAC to Kubernetes RBAC and replace admin groups", func() {
+		actualCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:             to.Ptr(true),
+			EnableAzureRBAC:     to.Ptr(true),
+			AdminGroupObjectIDs: []*string{to.Ptr("old-group")},
+		}
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterSpec.AADAdminGroupObjectIDs = []string{"new-group"}
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.AADProfile.Managed).To(Equal(to.Ptr(true)))
+		Expect(updatedCluster.Properties.AADProfile.EnableAzureRBAC).To(Equal(to.Ptr(false)))
+		Expect(updatedCluster.Properties.AADProfile.AdminGroupObjectIDs).To(HaveLen(1))
+		Expect(*updatedCluster.Properties.AADProfile.AdminGroupObjectIDs[0]).To(Equal("new-group"))
+	})
+
+	It("should switch from Kubernetes RBAC to Azure RBAC", func() {
+		actualCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:         to.Ptr(true),
+			EnableAzureRBAC: to.Ptr(false),
+		}
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.AADProfile.EnableAzureRBAC).To(Equal(to.Ptr(true)))
+	})
+
+	It("should keep the upstream Entra ID profile for local mode", func() {
+		actualCluster.Properties.AADProfile = &armcontainerservice.ManagedClusterAADProfile{
+			Managed:         to.Ptr(true),
+			EnableAzureRBAC: to.Ptr(true),
+		}
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeLocal)
+		desiredCluster, err := createManagedCluster(ctx, cred, workplacesClientMock, clusterSpec, "phase")
+		Expect(err).ToNot(HaveOccurred())
+
+		updatedCluster := updateCluster(*desiredCluster, *actualCluster, false)
+		Expect(updatedCluster.Properties.AADProfile.EnableAzureRBAC).To(Equal(to.Ptr(true)))
+	})
 })
 
 var _ = Describe("UpdateCluster", func() {
@@ -283,6 +351,85 @@ var _ = Describe("UpdateCluster", func() {
 	It("should successfully update cluster", func() {
 		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(armcontainerservice.ManagedClustersClientGetResponse{}, nil)
 		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).Return(pollerMock, nil)
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should leave local accounts unchanged when enableLocalAccounts is not set", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		actual := armcontainerservice.ManagedClustersClientGetResponse{ManagedCluster: armcontainerservice.ManagedCluster{
+			Properties: &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(false)},
+		}}
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(actual, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).
+			DoAndReturn(func(_ context.Context, _, _ string, mc armcontainerservice.ManagedCluster, _ *armcontainerservice.ManagedClustersClientBeginCreateOrUpdateOptions) (services.Poller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse], error) {
+				Expect(mc.Properties.DisableLocalAccounts).To(Equal(to.Ptr(false)))
+				return pollerMock, nil
+			})
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should keep local accounts disabled when enableLocalAccounts is not set", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraAzureRBAC)
+		actual := armcontainerservice.ManagedClustersClientGetResponse{ManagedCluster: armcontainerservice.ManagedCluster{
+			Properties: &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(true)},
+		}}
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(actual, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).
+			DoAndReturn(func(_ context.Context, _, _ string, mc armcontainerservice.ManagedCluster, _ *armcontainerservice.ManagedClustersClientBeginCreateOrUpdateOptions) (services.Poller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse], error) {
+				Expect(mc.Properties.DisableLocalAccounts).To(Equal(to.Ptr(true)))
+				return pollerMock, nil
+			})
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should not require admin groups on update for Entra ID with Kubernetes RBAC", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(armcontainerservice.ManagedClustersClientGetResponse{}, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).Return(pollerMock, nil)
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+	It("should refuse Kubernetes RBAC without admin groups when local accounts stay disabled", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		actual := armcontainerservice.ManagedClustersClientGetResponse{ManagedCluster: armcontainerservice.ManagedCluster{
+			Properties: &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(true)},
+		}}
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(actual, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(
+			MatchError(ContainSubstring("aadAdminGroupObjectIds must be set")))
+	})
+
+	It("should allow Kubernetes RBAC without admin groups when enableLocalAccounts is true", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterSpec.EnableLocalAccounts = to.Ptr(true)
+		actual := armcontainerservice.ManagedClustersClientGetResponse{ManagedCluster: armcontainerservice.ManagedCluster{
+			Properties: &armcontainerservice.ManagedClusterProperties{DisableLocalAccounts: to.Ptr(true)},
+		}}
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(actual, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).Return(pollerMock, nil)
+		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
+		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
+	})
+
+	It("should send the Kubernetes RBAC profile with admin groups and Azure RBAC disabled", func() {
+		clusterSpec.AuthMode = to.Ptr(aksv1.AuthModeEntraKubernetesRBAC)
+		clusterSpec.AADAdminGroupObjectIDs = []string{"new-group"}
+		actual := armcontainerservice.ManagedClustersClientGetResponse{ManagedCluster: armcontainerservice.ManagedCluster{
+			Properties: &armcontainerservice.ManagedClusterProperties{
+				AADProfile: &armcontainerservice.ManagedClusterAADProfile{Managed: to.Ptr(true), EnableAzureRBAC: to.Ptr(true)},
+			},
+		}}
+		clusterClientMock.EXPECT().Get(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, nil).Return(actual, nil)
+		clusterClientMock.EXPECT().BeginCreateOrUpdate(ctx, clusterSpec.ResourceGroup, clusterSpec.ClusterName, gomock.Any(), nil).
+			DoAndReturn(func(_ context.Context, _, _ string, mc armcontainerservice.ManagedCluster, _ *armcontainerservice.ManagedClustersClientBeginCreateOrUpdateOptions) (services.Poller[armcontainerservice.ManagedClustersClientCreateOrUpdateResponse], error) {
+				Expect(mc.Properties.AADProfile.EnableAzureRBAC).To(Equal(to.Ptr(false)))
+				Expect(mc.Properties.AADProfile.AdminGroupObjectIDs).To(HaveLen(1))
+				Expect(*mc.Properties.AADProfile.AdminGroupObjectIDs[0]).To(Equal("new-group"))
+				return pollerMock, nil
+			})
 		pollerMock.EXPECT().PollUntilDone(ctx, nil).Return(armcontainerservice.ManagedClustersClientCreateOrUpdateResponse{}, nil)
 		Expect(UpdateCluster(ctx, &Credentials{}, clusterClientMock, workplacesClientMock, clusterSpec, "active")).To(Succeed())
 	})

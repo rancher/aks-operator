@@ -146,7 +146,27 @@ type AKSClusterConfigSpec struct {
 	ManagedIdentity *bool `json:"managedIdentity" norman:"pointer"`
 	// UserAssignedIdentity - User assigned identity to be used for the cluster.
 	UserAssignedIdentity *string `json:"userAssignedIdentity" norman:"pointer"`
+	// AuthMode - How users and Rancher authenticate to and are authorized on the cluster.
+	// "local" uses local accounts with Kubernetes RBAC (default). EnableLocalAccounts is not used for this mode.
+	// "entraKubernetesRBAC" uses Microsoft Entra ID with Kubernetes RBAC.
+	// "entraAzureRBAC" uses Microsoft Entra ID with Azure RBAC.
+	AuthMode *string `json:"authMode,omitempty" norman:"pointer,noupdate"`
+	// AADAdminGroupObjectIDs - Microsoft Entra ID group object IDs granted cluster-admin on the managed Entra ID integration.
+	// Required when AuthMode is entraKubernetesRBAC and local accounts are disabled.
+	// +optional
+	AADAdminGroupObjectIDs []string `json:"aadAdminGroupObjectIds,omitempty" norman:"noupdate"`
+	// EnableLocalAccounts - Whether local accounts (admin kubeconfig) are enabled. Only used with an Entra ID AuthMode.
+	// On create, local accounts are disabled unless this is true. On update, unset leaves the cluster unchanged,
+	// true enables local accounts and false disables them. Disabling is refused on a cluster without managed Entra ID.
+	// +optional
+	EnableLocalAccounts *bool `json:"enableLocalAccounts,omitempty" norman:"pointer"`
 }
+
+const (
+	AuthModeLocal               = "local"
+	AuthModeEntraKubernetesRBAC = "entraKubernetesRBAC"
+	AuthModeEntraAzureRBAC      = "entraAzureRBAC"
+)
 
 type AKSClusterConfigStatus struct {
 	Phase          string `json:"phase"`
