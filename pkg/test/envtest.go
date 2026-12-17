@@ -6,7 +6,7 @@ import (
 	goruntime "runtime"
 
 	aksv1 "github.com/rancher/aks-operator/pkg/apis/aks.cattle.io/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	v1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -29,7 +29,7 @@ func StartEnvTest(testEnv *envtest.Environment) (*rest.Config, runtimeclient.Cli
 	_, filename, _, _ := goruntime.Caller(0) //nolint:dogsled
 	root := path.Join(path.Dir(filename), "..", "..", "..", "aks-operator")
 
-	testEnv.CRDs = []*apiextensionsv1.CustomResourceDefinition{
+	testEnv.CRDs = []*v1.CustomResourceDefinition{
 		// Add later if needed.
 	}
 	testEnv.CRDDirectoryPaths = []string{
